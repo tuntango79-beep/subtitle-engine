@@ -34,4 +34,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          STATUS_PATH: ${{ vars.STATUS_PATH }}
+          EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
         run: python watcher.py

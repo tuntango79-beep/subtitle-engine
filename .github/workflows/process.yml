@@ -4,16 +4,24 @@ on:
   workflow_dispatch:
     inputs:
       src_url:
-        required: true
+        required: false
+        default: ""
         type: string
       chat_id:
-        required: true
+        required: false
+        default: ""
         type: string
       message_id:
-        required: true
+        required: false
+        default: ""
         type: string
       job_id:
-        required: true
+        required: false
+        default: ""
+        type: string
+      mode:
+        required: false
+        default: "draft"
         type: string
 
 permissions:
@@ -47,4 +55,8 @@ jobs:
           CHAT_ID: ${{ inputs.chat_id }}
           MESSAGE_ID: ${{ inputs.message_id }}
           JOB_ID: ${{ inputs.job_id }}
+          MODE: ${{ inputs.mode }}
+          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          STATUS_PATH: ${{ vars.STATUS_PATH }}
+          EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
         run: python engine.py
