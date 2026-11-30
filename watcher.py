@@ -8,9 +8,11 @@ process.yml for it; save the offset; sleep 50s; dispatch watch.yml
 again so the chain never dies. Offset + setup flag live in ./state,
 carried between runs by actions/cache.
 
-Env: BOT_TOKEN, GH_TOKEN, GH_REPO. Optional: GH_REF (default main).
+Env: BOT_TOKEN, GH_TOKEN, GH_REPO. Optional: GH_REF (default main),
+TELEGRAPH_TOKEN + EXPORTS_PATH (the editor's export-ticket page; when
+set, each pass also dispatches render jobs for unsent tickets).
 """
-import json, os, pathlib, re, time, uuid
+import html, json, os, pathlib, re, time, uuid
 
 import requests
 
@@ -18,6 +20,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GH_TOKEN = os.environ["GH_TOKEN"]
 GH_REPO = os.environ["GH_REPO"]
 REF = os.environ.get("GH_REF", "main")
+TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
+EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 APP_URL = "https://tuntango79.neocities.org/subtitle/"
 STATE = pathlib.Path("state")
@@ -63,6 +67,63 @@ def setup_once():
     SETUP_FILE.write_text("1")
 
 
+def poll_exports():
+    """Dispatch a render job for every unsent export ticket on the
+    EXPORTS_PATH Telegraph page, then mark them sent and write the
+    page back. Any failure is swallowed — polling must never kill
+    the watch loop."""
+    if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
+        return
+    try:
+        r = requests.get(
+            f"https://api.telegra.ph/getPage/{EXPORTS_PATH}",
+            params={"return_content": "true"}, timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            print("exports getPage not ok", flush=True)
+            return
+        text = ""
+
+        def walk(nodes):
+            nonlocal text
+            for n in nodes or []:
+                if isinstance(n, str):
+                    text += n
+                elif isinstance(n, dict):
+                    walk(n.get("children"))
+
+        walk(d["result"].get("content"))
+        entries = json.loads(html.unescape(text).strip())
+        if not isinstance(entries, list):
+            return
+        changed = False
+        for e in entries:
+            if isinstance(e, dict) and not e.get("sent"):
+                gh_dispatch("process.yml",
+                            {"job_id": str(e.get("job_id", "")),
+                             "chat_id": str(e.get("chat_id") or ""),
+                             "message_id": "", "src_url": "",
+                             "mode": "render"})
+                e["sent"] = True
+                changed = True
+        if changed:
+            content = json.dumps(
+                [{"tag": "pre",
+                  "children": [json.dumps(entries,
+                                          ensure_ascii=False)]}],
+                ensure_ascii=False)
+            r = requests.post(
+                "https://api.telegra.ph/editPage",
+                data={"access_token": TELEGRAPH_TOKEN,
+                      "path": EXPORTS_PATH,
+                      "title": "Subtitle-Exports-12-01",
+                      "content": content}, timeout=30)
+            print("exports page write-back:", r.json().get("ok"),
+                  flush=True)
+    except Exception as e:
+        print("exports poll skipped:", e, flush=True)
+
+
 def main():
     if not SETUP_FILE.exists():
         setup_once()
@@ -97,9 +158,11 @@ def main():
             job_id = uuid.uuid4().hex[:10]
             gh_dispatch("process.yml",
                         {"src_url": url, "chat_id": str(chat),
-                         "message_id": str(mid), "job_id": job_id})
+                         "message_id": str(mid), "job_id": job_id,
+                         "mode": "draft"})
             processed += 1
         OFF_FILE.write_text(str(offset))
+        poll_exports()
     finally:
         print(f"processed {processed} job(s); self-chaining…",
               flush=True)

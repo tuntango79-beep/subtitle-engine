@@ -12,7 +12,18 @@ Release upload -> Telegram delivery message.
 
 Env: GROQ_API_KEY, GEMINI_API_KEY, BOT_TOKEN, GH_TOKEN, GH_REPO,
 SETTINGS_URL (optional), CHAT_ID, MESSAGE_ID (optional), SRC_URL,
-JOB_ID.
+JOB_ID, MODE ("draft" default, or "render"), TELEGRAPH_TOKEN,
+STATUS_PATH, EXPORTS_PATH (Telegraph store; all optional in draft
+mode, required in render mode).
+
+MODE=draft: download -> ASR -> translate -> OCR retime -> preview.mp4
++ job.json + source uploaded to release job-<JOB_ID>; status page
+upserted to stage "draft" for the Mini App editor.
+MODE=render: read the export ticket (edited segs + settings) for
+JOB_ID from the EXPORTS_PATH Telegraph page, download the stored
+source from release job-<JOB_ID>, render the final video with the
+edited values, upload output.mp4 + subtitles.srt to the same release,
+status page upserted to stage "done".
 """
 import base64, codecs, difflib, glob, html, json, os, re, subprocess
 import sys, time, urllib.parse, uuid
@@ -35,6 +46,10 @@ CHAT_ID = os.environ.get("CHAT_ID", "")
 MESSAGE_ID = os.environ.get("MESSAGE_ID") or None
 SRC_URL = os.environ.get("SRC_URL", "")
 JOB_ID = os.environ.get("JOB_ID", "job")
+MODE = (os.environ.get("MODE") or "draft").strip().lower()
+TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
+STATUS_PATH = os.environ.get("STATUS_PATH", "")
+EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 GBASE = "https://generativelanguage.googleapis.com/v1beta"
 CHUNK_S = 240
 PAUSE_SPLIT = 0.8
@@ -161,6 +176,9 @@ class Progress:
                 and now - self.last_t < 30):
             return
         self.last_pct, self.last_stage, self.last_t = pct, stage, now
+        if not CHAT_ID:
+            print(f"progress {pct}% — {stage}", flush=True)
+            return
         text = f"⏳ {pct}% — {stage}"
         if self.mid:
             tg("editMessageText", chat_id=CHAT_ID, message_id=self.mid,
@@ -175,10 +193,81 @@ PROG = Progress()
 
 
 def fail(stage_my, err):
-    tg("sendMessage", chat_id=CHAT_ID,
-       text=f"❌ အဆင့် «{stage_my}» မှာ ရပ်သွားပါတယ်\n{err}")
+    if CHAT_ID:
+        tg("sendMessage", chat_id=CHAT_ID,
+           text=f"❌ အဆင့် «{stage_my}» မှာ ရပ်သွားပါတယ်\n{err}")
     print(f"FAILED at {stage_my}: {err}", flush=True)
     sys.exit(1)
+
+
+# ------------------------------------------------------------ telegraph
+def _telegraph_read(path):
+    """Return the JSON array stored in a Telegraph page's <pre> node
+    (the shared-store shape used by the settings/status/exports
+    pages). Returns [] on any failure."""
+    try:
+        r = requests.get(f"https://api.telegra.ph/getPage/{path}",
+                         params={"return_content": "true"},
+                         headers={"User-Agent": UA}, timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            return []
+        text = ""
+
+        def walk(nodes):
+            nonlocal text
+            for n in nodes or []:
+                if isinstance(n, str):
+                    text += n
+                elif isinstance(n, dict):
+                    walk(n.get("children"))
+
+        walk(d["result"].get("content"))
+        arr = json.loads(html.unescape(text).strip())
+        return arr if isinstance(arr, list) else []
+    except Exception as e:
+        print("telegraph read failed:", e, flush=True)
+        return []
+
+
+def _telegraph_write(path, title, arr):
+    content = json.dumps(
+        [{"tag": "pre",
+          "children": [json.dumps(arr, ensure_ascii=False)]}],
+        ensure_ascii=False)
+    r = requests.post("https://api.telegra.ph/editPage",
+                      data={"access_token": TELEGRAPH_TOKEN,
+                            "path": path, "title": title,
+                            "content": content}, timeout=30)
+    d = r.json()
+    if not d.get("ok"):
+        raise RuntimeError(f"telegraph editPage failed: {d}")
+    return d
+
+
+def telegraph_upsert_status(fields):
+    """Merge `fields` into this job's object on the STATUS page
+    (create the object if absent). Silent no-op when the Telegraph
+    env vars are missing."""
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        return
+    try:
+        arr = _telegraph_read(STATUS_PATH)
+        for i, e in enumerate(arr):
+            if isinstance(e, dict) and str(e.get("id")) == str(JOB_ID):
+                merged = dict(e)
+                merged.update(fields)
+                arr[i] = merged
+                break
+        else:
+            entry = {"id": JOB_ID}
+            entry.update(fields)
+            arr.append(entry)
+        _telegraph_write(STATUS_PATH, "Subtitle Status", arr)
+        print("telegraph status upserted:", fields.get("stage"),
+              flush=True)
+    except Exception as e:
+        print("telegraph status upsert skipped:", e, flush=True)
 
 
 # ------------------------------------------------------------- download
@@ -326,6 +415,29 @@ def has_audio(path):
          "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
         capture_output=True, text=True).stdout
     return bool(out.strip())
+
+
+def make_preview(video, out):
+    """Small editor preview: same 9:16 centre-crop as the final
+    render, scaled to 360x640, crf 30, ~500 kbps cap, aac 64k audio
+    when the source has any."""
+    sw, sh, _ = ffprobe(video)
+    if sw / sh > 9 / 16:
+        ch, cw = sh, int(sh * 9 / 16)
+    else:
+        cw, ch = sw, int(sw * 16 / 9)
+    cx, cy = (sw - cw) // 2, (sh - ch) // 2
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
+           "-vf", f"crop={cw}:{ch}:{cx}:{cy},scale=360:640",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+           "-maxrate", "500k", "-bufsize", "1000k"]
+    if has_audio(video):
+        cmd += ["-c:a", "aac", "-b:a", "64k"]
+    else:
+        cmd += ["-an"]
+    cmd += [str(out)]
+    subprocess.run(cmd, check=True)
+    return out
 
 
 # ------------------------------------------------------------------ ASR
@@ -835,8 +947,42 @@ def upload_asset(release, path, ctype):
     return r.json()["browser_download_url"]
 
 
+def _gh_hdr():
+    return {"Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json", "User-Agent": UA}
+
+
+def list_assets(release):
+    r = requests.get(
+        f"https://api.github.com/repos/{GH_REPO}/releases/"
+        f"{release['id']}/assets", headers=_gh_hdr(), timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def delete_asset(asset_id):
+    r = requests.delete(
+        f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
+        f"{asset_id}", headers=_gh_hdr(), timeout=60)
+    r.raise_for_status()
+
+
+def download_asset(asset, dest):
+    hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
+           "Accept": "application/octet-stream"}
+    with requests.get(
+            f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
+            f"{asset['id']}", headers=hdr, stream=True,
+            timeout=3600) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    return dest
+
+
 # ----------------------------------------------------------------- main
-def main():
+def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
         sys.exit(2)
@@ -863,6 +1009,7 @@ def main():
     except Exception as e:
         fail("အသံ မှတ်သား (ASR)", e)
     PROG.update(35, "အသံ မှတ်သားပြီး")
+    PROG.update(40, "ဘာသာပြန်နေတယ်")
     try:
         cues = build_cues(data)
         system_text = SYSTEM6
@@ -875,6 +1022,7 @@ def main():
     except Exception as e:
         fail("ဘာသာပြန်", e)
     PROG.update(55, "ဘာသာပြန်ပြီး")
+    PROG.update(60, "အချိန် ညှိနေတယ်")
     try:
         ivs = ocr_intervals(video, duration)
         if ivs:
@@ -888,26 +1036,124 @@ def main():
     except Exception as e:
         print("OCR retime skipped:", e, flush=True)
     PROG.update(70, "အချိန် ညှိပြီး")
+    job_path = WORK / "job.json"
+    job_path.write_text(json.dumps(
+        {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
+         "duration": duration, "sample": bool(cfg.get("sample")),
+         "segs": segs}, ensure_ascii=False), encoding="utf-8")
+    PROG.update(80, "Preview ဖန်တီးနေတယ်")
+    preview = WORK / "preview.mp4"
+    try:
+        make_preview(video, preview)
+    except Exception as e:
+        fail("Preview ဖန်တီး", e)
+    PROG.update(90, "တင်နေတယ်")
+    try:
+        rel = gh_release(title)
+        upload_asset(rel, video, "video/mp4")
+        preview_url = upload_asset(rel, preview, "video/mp4")
+        upload_asset(rel, job_path, "application/json")
+    except Exception as e:
+        fail("GitHub သို့ တင်", e)
+    PROG.update(98, "တင်ပြီးပြီ")
+    telegraph_upsert_status({"title": title, "stage": "draft",
+                             "pct": 100, "preview": preview_url,
+                             "result": None, "chat_id": CHAT_ID})
+    done_text = "Draft ရပြီ ✓ App မှာ ဖွင့်ပြီး ပြင်လို့ရပြီ"
+    if PROG.mid:
+        tg("editMessageText", chat_id=CHAT_ID, message_id=PROG.mid,
+           text=done_text)
+    else:
+        tg("sendMessage", chat_id=CHAT_ID, text=done_text)
+    print("DRAFT DONE", preview_url, flush=True)
+
+
+def main_render():
+    if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
+        print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
+              "render mode", flush=True)
+        sys.exit(2)
+    entries = _telegraph_read(EXPORTS_PATH)
+    entry = next((e for e in entries
+                  if isinstance(e, dict)
+                  and str(e.get("job_id")) == str(JOB_ID)), None)
+    if entry is None:
+        print(f"no export ticket for job {JOB_ID}", flush=True)
+        sys.exit(2)
+    segs = []
+    for s in entry.get("segs") or []:
+        segs.append({"start": float(s.get("start", 0)),
+                     "end": float(s.get("end", 0)),
+                     "en": s.get("en", ""), "my": s.get("my", "")})
+    cfg = dict(DEFAULT_CFG)
+    if isinstance(entry.get("settings"), dict):
+        cfg.update(entry["settings"])
+    title = str(entry.get("title") or JOB_ID)
+    PROG.update(10, "Source ဆွဲနေတယ်")
+    try:
+        rel = gh_release(title)
+        assets = list_assets(rel)
+    except Exception as e:
+        fail("GitHub release", e)
+    src_asset = next((a for a in assets
+                      if a["name"].startswith("source")), None)
+    if src_asset is None:
+        fail("Source ရှာ", "no source* asset in the release")
+    video = WORK / src_asset["name"]
+    try:
+        download_asset(src_asset, video)
+    except Exception as e:
+        fail("Source ဒေါင်းလုပ်", e)
+    _, _, full_dur = ffprobe(video)
+    duration = full_dur
+    job_asset = next((a for a in assets if a["name"] == "job.json"),
+                     None)
+    if job_asset is not None:
+        try:
+            jp = download_asset(job_asset, WORK / "job_in.json")
+            jd = json.loads(pathlib.Path(jp).read_text(encoding="utf-8"))
+            if jd.get("title"):
+                title = str(jd["title"])
+            if jd.get("duration"):
+                duration = min(full_dur, float(jd["duration"]))
+        except Exception as e:
+            print("job.json read skipped:", e, flush=True)
+    if segs:
+        duration = min(duration, max(s["end"] for s in segs) + 0.5)
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
     try:
         out = render(video, segs, cfg, duration,
-                     lambda f: PROG.update(75 + 20 * f,
+                     lambda f: PROG.update(20 + 70 * f,
                                            "ဗီဒီယို ဖန်တီးနေတယ်"))
     except Exception as e:
         fail("ဗီဒီယို ဖန်တီး (render)", e)
-    PROG.update(98, "တင်နေတယ်")
+    PROG.update(95, "တင်နေတယ်")
     try:
-        rel = gh_release(title)
+        for a in list_assets(rel):
+            if a["name"] in ("output.mp4", "subtitles.srt"):
+                delete_asset(a["id"])
         video_url = upload_asset(rel, out, "video/mp4")
-        srt_url = upload_asset(rel, srt_path, "application/x-subrip")
+        upload_asset(rel, srt_path, "application/x-subrip")
     except Exception as e:
         fail("GitHub သို့ တင်", e)
+    fields = {"title": title, "stage": "done", "pct": 100,
+              "result": video_url}
+    if CHAT_ID:
+        fields["chat_id"] = CHAT_ID
+    telegraph_upsert_status(fields)
     PROG.update(100, "ပြီးပါပြီ ✓")
-    tg("sendMessage", chat_id=CHAT_ID,
-       text=(f"✅ ပြီးပါပြီ — {title}\n\n🎬 Video: {video_url}\n"
-             f"📄 Subtitles (.srt): {srt_url}"))
-    print("DONE", video_url, flush=True)
+    if CHAT_ID:
+        tg("sendMessage", chat_id=CHAT_ID,
+           text=f"ပြီးပြီ ✓ Download: {video_url}")
+    print("RENDER DONE", video_url, flush=True)
+
+
+def main():
+    if MODE == "render":
+        main_render()
+    else:
+        main_draft()
 
 
 if __name__ == "__main__":
