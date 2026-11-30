@@ -282,15 +282,37 @@ def voe_source(page_url):
     """Proven VOE extractor: mirror page's application/json blob ->
     ROT13 -> delimiter swap -> strip '_' -> b64 -> -3/byte -> reverse
     -> b64 -> JSON 'source' (HLS master)."""
-    r = requests.get(page_url, headers={"User-Agent": UA}, timeout=60)
-    r.raise_for_status()
-    page = r.text
+    page = ""
+    m = None
+    url = page_url
+    for _hop in range(4):
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+        r.raise_for_status()
+        page = r.text
+        m = re.search(r'<script type="application/json">(.*?)</script>',
+                      page, re.S)
+        if m:
+            break
+        # VOE landing pages are often a JS redirect to a mirror host —
+        # follow window.location targets manually (requests runs no JS).
+        nxt = None
+        for pat in (r"window\.location\.href\s*=\s*'([^']+)'",
+                    r'window\.location\.href\s*=\s*"([^"]+)"',
+                    r"location\.href\s*=\s*'([^']+)'",
+                    r"window\.location\s*=\s*'([^']+)'"):
+            mm = re.search(pat, page)
+            if mm and mm.group(1).startswith("http"):
+                nxt = mm.group(1)
+                break
+        if not nxt or nxt == url:
+            break
+        url = nxt
     title = ""
     mt = re.search(r"<title>(.*?)</title>", page, re.S)
     if mt:
         title = re.sub(r"\s+", " ", html.unescape(mt.group(1))).strip()
-    m = re.search(r'<script type="application/json">(.*?)</script>',
-                  page, re.S)
+        if title.lower().startswith("redirecting"):
+            title = ""
     if not m:
         raise RuntimeError("VOE json blob not found")
     s = codecs.decode(m.group(1).strip(), "rot_13")
