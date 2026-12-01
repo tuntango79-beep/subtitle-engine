@@ -560,8 +560,41 @@ def clean_my(t):
     return re.sub(r"\s+", " ", t).strip()
 
 
+_GEMINI_MODELS = ["gemini-3-flash-preview", "gemini-3.1-flash-lite"]
+_GEMINI_MODEL_IDX = [0]  # sticks to the fallback once the primary is capped
+
+
+def _gemini_call(model, body):
+    """One generateContent call. On 429/503, wait (Retry-After if given,
+    else exponential backoff) and retry — free-tier caps are per-minute,
+    so patience beats failure. Returns the response JSON."""
+    waits = [30, 60, 120, 240, 240]
+    for attempt in range(len(waits) + 1):
+        r = requests.post(
+            f"{GBASE}/models/{model}:generateContent",
+            headers={"x-goog-api-key": GEMINI_KEY,
+                     "Content-Type": "application/json",
+                     "User-Agent": UA},
+            json=body, timeout=180)
+        if r.status_code in (429, 503) and attempt < len(waits):
+            wait = waits[attempt]
+            ra = r.headers.get("Retry-After")
+            if ra and ra.isdigit():
+                wait = min(300, max(wait, int(ra)))
+            print(f"Gemini {model} HTTP {r.status_code} — waiting "
+                  f"{wait}s (attempt {attempt + 1})", flush=True)
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        return r.json()
+    r.raise_for_status()
+    return r.json()
+
+
 def gemini_translate(lines, system_text):
-    """run_sample6.gemini_translate with a plain x-goog-api-key."""
+    """run_sample6.gemini_translate with a plain x-goog-api-key,
+    429 backoff + a lite-model rescue if the preview model's
+    free quota is exhausted."""
     out = []
     B = 8
     for i in range(0, len(lines), B):
@@ -574,28 +607,37 @@ def gemini_translate(lines, system_text):
                 "generationConfig": {"temperature": 0.3,
                                      "maxOutputTokens": 8000}}
         parts = None
-        for attempt in range(2):
-            r = requests.post(
-                f"{GBASE}/models/gemini-3-flash-preview:generateContent",
-                headers={"x-goog-api-key": GEMINI_KEY,
-                         "Content-Type": "application/json",
-                         "User-Agent": UA},
-                json=body, timeout=180)
-            r.raise_for_status()
-            d = r.json()
-            text = d["candidates"][0]["content"]["parts"][0]["text"]
-            parts = []
-            for line in text.splitlines():
-                line = re.sub(r"^\s*\d+\s*[.):\-]\s*", "", line).strip()
-                if line:
-                    parts.append(line)
-            if len(parts) == len(batch):
+        while _GEMINI_MODEL_IDX[0] < len(_GEMINI_MODELS):
+            model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+            try:
+                for attempt in range(2):
+                    d = _gemini_call(model, body)
+                    text = d["candidates"][0]["content"]["parts"][0]["text"]
+                    parts = []
+                    for line in text.splitlines():
+                        line = re.sub(r"^\s*\d+\s*[.):\-]\s*", "",
+                                      line).strip()
+                        if line:
+                            parts.append(line)
+                    if len(parts) == len(batch):
+                        break
+                    parts = None
                 break
-            parts = None
+            except requests.HTTPError as e:
+                if (e.response is not None
+                        and e.response.status_code in (429, 503)
+                        and _GEMINI_MODEL_IDX[0] + 1 < len(_GEMINI_MODELS)):
+                    _GEMINI_MODEL_IDX[0] += 1
+                    print(f"Gemini: switching to "
+                          f"{_GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]} "
+                          f"(quota rescue)", flush=True)
+                    parts = None
+                    continue
+                raise
         if parts is None:
             raise RuntimeError("Gemini returned a wrong line count")
         out.extend(parts)
-        time.sleep(2)
+        time.sleep(6)
     return out
 
 
