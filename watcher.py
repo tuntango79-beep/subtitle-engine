@@ -156,6 +156,11 @@ def main():
         for upd in data.get("result", []):
             offset = upd["update_id"] + 1
             msg = upd.get("message") or {}
+            # DEBUG (2026-12-02): log every sender so a wrong OWNER_ID
+            # can be diagnosed from the run log.
+            print("update: from_id=", (msg.get("from") or {}).get("id"),
+                  "chat_id=", (msg.get("chat") or {}).get("id"),
+                  "text=", (msg.get("text") or "")[:60], flush=True)
             # Owner lock: silently ignore everyone but the owner.
             if (msg.get("from") or {}).get("id") != OWNER_ID:
                 continue
