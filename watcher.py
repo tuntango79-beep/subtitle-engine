@@ -152,6 +152,9 @@ def main():
             offset = 0
     processed = 0
     try:
+        wh = tg("getWebhookInfo")
+        pending = (wh.get("result") or {}).get("pending_update_count")
+        print("offset=", offset, "pending=", pending, flush=True)
         r = requests.get(f"{API}/getUpdates",
                          params={"offset": offset, "timeout": 5,
                                  "allowed_updates": '["message"]'},
@@ -159,6 +162,16 @@ def main():
         data = r.json()
         if not data.get("ok"):
             print("getUpdates not ok:", data, flush=True)
+        if not data.get("result") and pending:
+            # Self-heal: updates are waiting but the stored offset
+            # skips past them (poisoned bookmark) — refetch from 0.
+            print("offset skips pending updates; refetching from 0",
+                  flush=True)
+            r = requests.get(f"{API}/getUpdates",
+                             params={"offset": 0, "timeout": 5,
+                                     "allowed_updates": '["message"]'},
+                             timeout=30)
+            data = r.json()
         for upd in data.get("result", []):
             offset = upd["update_id"] + 1
             msg = upd.get("message") or {}
