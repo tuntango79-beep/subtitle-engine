@@ -136,6 +136,12 @@ def poll_exports():
 
 
 def main():
+    # DEBUG (2026-12-02): print which bot this token actually is —
+    # if the token belongs to a different bot than the one the owner
+    # messages, getUpdates stays empty forever.
+    me = tg("getMe")
+    print("getMe:", (me.get("result") or {}).get("username"),
+          (me.get("result") or {}).get("id"), flush=True)
     if not SETUP_FILE.exists():
         setup_once()
     offset = 0
