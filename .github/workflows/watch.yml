@@ -37,4 +37,5 @@ jobs:
           TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
           STATUS_PATH: ${{ vars.STATUS_PATH }}
           EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
+          JOBS_PATH: ${{ vars.JOBS_PATH }}
         run: python watcher.py
