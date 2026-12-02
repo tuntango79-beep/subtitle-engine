@@ -24,6 +24,10 @@ TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 APP_URL = "https://tuntango79.neocities.org/subtitle/"
+# Owner lock (his decision 2026-12-02): the bot serves ONLY his own
+# Telegram account. Messages from anyone else are silently ignored —
+# no reply, no job, no quota spent.
+OWNER_ID = 8067263811
 STATE = pathlib.Path("state")
 STATE.mkdir(exist_ok=True)
 OFF_FILE = STATE / "offset.txt"
@@ -99,6 +103,13 @@ def poll_exports():
         changed = False
         for e in entries:
             if isinstance(e, dict) and not e.get("sent"):
+                # Owner lock: render only the owner's own tickets
+                # (an empty chat_id is the owner's browser fallback).
+                if str(e.get("chat_id") or "") not in ("",
+                                                       str(OWNER_ID)):
+                    e["sent"] = True
+                    changed = True
+                    continue
                 gh_dispatch("process.yml",
                             {"job_id": str(e.get("job_id", "")),
                              "chat_id": str(e.get("chat_id") or ""),
@@ -145,6 +156,9 @@ def main():
         for upd in data.get("result", []):
             offset = upd["update_id"] + 1
             msg = upd.get("message") or {}
+            # Owner lock: silently ignore everyone but the owner.
+            if (msg.get("from") or {}).get("id") != OWNER_ID:
+                continue
             text = msg.get("text") or msg.get("caption") or ""
             m = re.search(r"https?://\S+", text)
             chat = (msg.get("chat") or {}).get("id")
