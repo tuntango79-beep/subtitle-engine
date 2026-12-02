@@ -12,7 +12,8 @@ Env: BOT_TOKEN, GH_TOKEN, GH_REPO. Optional: GH_REF (default main),
 TELEGRAPH_TOKEN + EXPORTS_PATH (the editor's export-ticket page; when
 set, each pass also dispatches render jobs for unsent tickets).
 """
-import html, json, os, pathlib, re, time, uuid
+import hashlib, hmac, html, json, os, pathlib, re, time
+import urllib.parse, uuid
 
 import requests
 
@@ -22,6 +23,7 @@ GH_REPO = os.environ["GH_REPO"]
 REF = os.environ.get("GH_REF", "main")
 TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
+JOBS_PATH = os.environ.get("JOBS_PATH", "")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 APP_URL = "https://tuntango79.neocities.org/subtitle/"
 # Owner lock (his decision 2026-12-02): the bot serves ONLY his own
@@ -69,6 +71,99 @@ def setup_once():
                       "description": "အကူအညီ"}])
     print("setMyCommands:", d.get("ok"), flush=True)
     SETUP_FILE.write_text("1")
+
+
+def _read_tg_page(path):
+    r = requests.get(f"https://api.telegra.ph/getPage/{path}",
+                     params={"return_content": "true"}, timeout=30)
+    d = r.json()
+    if not d.get("ok"):
+        return None
+    text = ""
+
+    def walk(nodes):
+        nonlocal text
+        for n in nodes or []:
+            if isinstance(n, str):
+                text += n
+            elif isinstance(n, dict):
+                walk(n.get("children"))
+
+    walk(d["result"].get("content"))
+    return json.loads(html.unescape(text).strip())
+
+
+def _write_tg_page(path, title, entries):
+    content = json.dumps(
+        [{"tag": "pre",
+          "children": [json.dumps(entries, ensure_ascii=False)]}],
+        ensure_ascii=False)
+    r = requests.post(
+        "https://api.telegra.ph/editPage",
+        data={"access_token": TELEGRAPH_TOKEN, "path": path,
+              "title": title, "content": content}, timeout=30)
+    return r.json().get("ok")
+
+
+def _verify_init_data(init_data):
+    """Verify a Telegram WebApp initData string against our bot
+    token; return the user dict when genuine, else None. Only a
+    real Telegram client opened through this bot can produce one,
+    so a verified job cannot be forged from a web page view."""
+    try:
+        pairs = dict(urllib.parse.parse_qsl(init_data))
+        given = pairs.pop("hash", "")
+        if not given:
+            return None
+        dcs = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(),
+                          hashlib.sha256).digest()
+        calc = hmac.new(secret, dcs.encode(),
+                        hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, given):
+            return None
+        return json.loads(pairs.get("user") or "{}")
+    except Exception:
+        return None
+
+
+def poll_jobs():
+    """Dispatch a draft job for every unsent job request the Mini
+    App wrote to the JOBS_PATH Telegraph page (his 2026-12-02 ask:
+    start work from inside the app, no bot-chat pasting). Only
+    requests with a verified Telegram initData are honoured, so
+    the Gemini quota cannot be burned by a forged page entry."""
+    if not (TELEGRAPH_TOKEN and JOBS_PATH):
+        return
+    try:
+        entries = _read_tg_page(JOBS_PATH)
+        if not isinstance(entries, list):
+            return
+        changed = False
+        for e in entries:
+            if isinstance(e, dict) and not e.get("sent"):
+                user = _verify_init_data(e.get("init") or "")
+                url = (e.get("url") or "").strip()
+                if user and re.match(r"https?://\S+$", url):
+                    print("job from user:", user.get("id"),
+                          user.get("username"), url[:60], flush=True)
+                    gh_dispatch("process.yml",
+                                {"src_url": url,
+                                 "chat_id": str(user.get("id")),
+                                 "message_id": "",
+                                 "job_id": uuid.uuid4().hex[:10],
+                                 "mode": "draft"})
+                else:
+                    print("job rejected (unverified or bad url)",
+                          flush=True)
+                e["sent"] = True
+                changed = True
+        if changed:
+            print("jobs page write-back:",
+                  _write_tg_page(JOBS_PATH, "Subtitle-Jobs-12-02",
+                                 entries), flush=True)
+    except Exception as e:
+        print("jobs poll skipped:", e, flush=True)
 
 
 def poll_exports():
@@ -200,6 +295,7 @@ def main():
                          "mode": "draft"})
             processed += 1
         OFF_FILE.write_text(str(offset))
+        poll_jobs()
         poll_exports()
     finally:
         print(f"processed {processed} job(s); self-chaining…",
