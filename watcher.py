@@ -29,7 +29,11 @@ APP_URL = "https://tuntango79.neocities.org/subtitle/"
 # Owner lock (his decision 2026-12-02): the bot serves ONLY his own
 # Telegram account. Messages from anyone else are silently ignored —
 # no reply, no job, no quota spent.
-OWNER_ID = 8067263811
+# ID corrected 2026-12-05: 6404771660 is his real account (@Tutoriayt),
+# proven by the verified WebApp initData of his own in-app job — the
+# old value 8067263811 belongs to a different account of his, which is
+# why the lock silently ate his own bot-chat messages on 2026-12-02.
+OWNER_ID = 6404771660
 STATE = pathlib.Path("state")
 STATE.mkdir(exist_ok=True)
 OFF_FILE = STATE / "offset.txt"
@@ -37,26 +41,44 @@ SETUP_FILE = STATE / "setup_done"
 
 
 def tg(method, **kw):
-    r = requests.post(f"{API}/{method}", json=kw, timeout=30)
-    try:
-        return r.json()
-    except Exception:
-        return {"ok": False, "status": r.status_code}
+    # Retried: a transient connection reset must NEVER raise out of
+    # here — on 2026-12-03 exactly that killed a run before its
+    # self-chain dispatch and the whole watch chain died silently.
+    for attempt in range(3):
+        try:
+            r = requests.post(f"{API}/{method}", json=kw, timeout=30)
+            try:
+                return r.json()
+            except Exception:
+                return {"ok": False, "status": r.status_code}
+        except Exception as e:
+            print(f"tg {method} attempt {attempt + 1} failed: {e}",
+                  flush=True)
+            time.sleep(3 * (attempt + 1))
+    return {"ok": False, "status": 0}
 
 
 def gh_dispatch(workflow, inputs=None):
     body = {"ref": REF}
     if inputs:
         body["inputs"] = inputs
-    r = requests.post(
-        f"https://api.github.com/repos/{GH_REPO}/actions/workflows/"
-        f"{workflow}/dispatches",
-        headers={"Authorization": f"Bearer {GH_TOKEN}",
-                 "Accept": "application/vnd.github+json",
-                 "User-Agent": "subtitle-watcher"},
-        json=body, timeout=60)
-    print(f"dispatch {workflow}: HTTP {r.status_code}", flush=True)
-    return r.status_code
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                f"https://api.github.com/repos/{GH_REPO}/actions/"
+                f"workflows/{workflow}/dispatches",
+                headers={"Authorization": f"Bearer {GH_TOKEN}",
+                         "Accept": "application/vnd.github+json",
+                         "User-Agent": "subtitle-watcher"},
+                json=body, timeout=60)
+            print(f"dispatch {workflow}: HTTP {r.status_code}",
+                  flush=True)
+            return r.status_code
+        except Exception as e:
+            print(f"dispatch {workflow} attempt {attempt + 1} "
+                  f"failed: {e}", flush=True)
+            time.sleep(5 * (attempt + 1))
+    return 0
 
 
 def setup_once():
@@ -231,22 +253,22 @@ def poll_exports():
 
 
 def main():
-    # DEBUG (2026-12-02): print which bot this token actually is —
-    # if the token belongs to a different bot than the one the owner
-    # messages, getUpdates stays empty forever.
-    me = tg("getMe")
-    print("getMe:", (me.get("result") or {}).get("username"),
-          (me.get("result") or {}).get("id"), flush=True)
-    if not SETUP_FILE.exists():
-        setup_once()
-    offset = 0
-    if OFF_FILE.exists():
-        try:
-            offset = int(OFF_FILE.read_text().strip() or 0)
-        except ValueError:
-            offset = 0
     processed = 0
     try:
+        # DEBUG (2026-12-02): print which bot this token actually is.
+        # Everything lives INSIDE this try so the self-chain dispatch
+        # in finally runs no matter what fails above it.
+        me = tg("getMe")
+        print("getMe:", (me.get("result") or {}).get("username"),
+              (me.get("result") or {}).get("id"), flush=True)
+        if not SETUP_FILE.exists():
+            setup_once()
+        offset = 0
+        if OFF_FILE.exists():
+            try:
+                offset = int(OFF_FILE.read_text().strip() or 0)
+            except ValueError:
+                offset = 0
         wh = tg("getWebhookInfo")
         pending = (wh.get("result") or {}).get("pending_update_count")
         print("offset=", offset, "pending=", pending, flush=True)
