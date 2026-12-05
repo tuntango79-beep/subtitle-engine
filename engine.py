@@ -129,6 +129,43 @@ DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.685,
 
 
 # ------------------------------------------------------------- settings
+def _settings_candidates(text):
+    """Yield parsed JSON dicts that might hold the settings. The
+    settings page is a Telegraph API envelope ({"ok":..,"result":
+    {"description": "<settings json>", "content": [...]}}), so the
+    raw text's first "{" is the envelope, not the settings — scanning
+    for the first "{" silently returned defaults (sample=False) and
+    ran full-length jobs. Prefer the description/content payloads,
+    then any "{" whose object holds a known settings key."""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            res = data.get("result")
+            if isinstance(res, dict):
+                desc = res.get("description")
+                if isinstance(desc, str):
+                    yield desc
+                content = res.get("content")
+                if isinstance(content, list):
+                    buf = []
+
+                    def _walk(nodes):
+                        for n in nodes:
+                            if isinstance(n, dict):
+                                if isinstance(n.get("children"), list):
+                                    _walk(n["children"])
+                                elif isinstance(n.get("children"), str):
+                                    buf.append(n["children"])
+                            elif isinstance(n, str):
+                                buf.append(n)
+                    _walk(content)
+                    if buf:
+                        yield "".join(buf)
+    except Exception:
+        pass
+    yield text
+
+
 def load_settings():
     cfg = dict(DEFAULT_CFG)
     if not SETTINGS_URL:
@@ -137,13 +174,34 @@ def load_settings():
         r = requests.get(SETTINGS_URL, headers={"User-Agent": UA},
                          timeout=30)
         text = html.unescape(r.text)
-        i = text.find("{")
-        if i >= 0:
-            obj, _ = json.JSONDecoder().raw_decode(text[i:])
-            if isinstance(obj, dict):
+        for cand in _settings_candidates(text):
+            try:
+                obj = json.loads(cand)
+            except Exception:
+                # plain page text: scan "{" positions for an object
+                # holding a known settings key
+                obj = None
+                dec = json.JSONDecoder()
+                for m in re.finditer(r"\{", cand):
+                    try:
+                        o, _ = dec.raw_decode(cand[m.start():])
+                    except Exception:
+                        continue
+                    if isinstance(o, dict) and any(
+                            k in o for k in cfg):
+                        obj = o
+                        break
+                if obj is None:
+                    continue
+            if isinstance(obj, dict) and any(k in obj for k in cfg):
                 for k in cfg:
                     if k in obj:
                         cfg[k] = obj[k]
+                print(f"settings loaded: sample={cfg.get('sample')}",
+                      flush=True)
+                return cfg
+        print("settings: no settings object found, using defaults",
+              flush=True)
     except Exception as e:
         print("settings fetch failed, using defaults:", e, flush=True)
     return cfg
@@ -431,6 +489,28 @@ def ffprobe(path):
     return int(st["width"]), int(st["height"]), float(d["format"]["duration"])
 
 
+def probe_sar(path):
+    """Sample aspect ratio as a float (1.0 when square/unknown).
+
+    Some sources (VOE especially) store a SQUARE frame whose pixels
+    are not square: e.g. 720x720 storage with SAR 9:16 is MEANT to be
+    displayed as 405x720 vertical. Ignoring SAR stretches people and
+    wrecks quality — this is the 'size error' that makes other tools
+    re-encode once just to normalise the size before subtitling."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=sample_aspect_ratio",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, check=True).stdout
+        s = json.loads(out)["streams"][0].get("sample_aspect_ratio") \
+            or "1:1"
+        n, d = s.split(":")
+        return int(n) / int(d) if int(d) else 1.0
+    except Exception:
+        return 1.0
+
+
 def has_audio(path):
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a",
@@ -439,18 +519,28 @@ def has_audio(path):
     return bool(out.strip())
 
 
-def make_preview(video, out):
+def make_preview(video, out, duration=None):
     """Small editor preview: same 9:16 centre-crop as the final
     render, scaled to 360x640, crf 30, ~500 kbps cap, aac 64k audio
-    when the source has any."""
+    when the source has any. duration caps the preview (a 60 s sample
+    draft must not transcode the whole source)."""
     sw, sh, _ = ffprobe(video)
-    if sw / sh > 9 / 16:
-        ch, cw = sh, int(sh * 9 / 16)
+    sar = probe_sar(video)
+    nw = max(2, int(sw * sar) // 2 * 2)
+    nh = max(2, sh // 2 * 2)
+    if nw / nh > 9 / 16:
+        ch, cw = nh, int(nh * 9 / 16)
     else:
-        cw, ch = sw, int(sw * 16 / 9)
-    cx, cy = (sw - cw) // 2, (sh - ch) // 2
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
-           "-vf", f"crop={cw}:{ch}:{cx}:{cy},scale=360:640",
+        cw, ch = nw, int(nw * 16 / 9)
+    cx, cy = (nw - cw) // 2, (nh - ch) // 2
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if duration:
+        cmd += ["-t", str(duration)]
+    cmd += ["-i", str(video),
+            "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
+                   ":flags=lanczos,setsar=1,"
+                   f"crop={cw}:{ch}:{cx}:{cy},scale=360:640"
+                   ":flags=lanczos,setsar=1",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
            "-maxrate", "500k", "-bufsize", "1000k"]
     if has_audio(video):
@@ -486,12 +576,13 @@ def transcribe(wav, duration, cb):
     for i in range(n):
         a = i * CHUNK_S
         part_wav = chunks_dir / f"c{i:03d}.wav"
-        if not part_wav.exists():
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(a),
-                 "-t", str(CHUNK_S), "-i", str(wav), "-vn", "-ar", "16000",
-                 "-ac", "1", "-codec:a", "pcm_s16le", str(part_wav)],
-                check=True)
+        # Always re-split: reusing a previous job's chunk (same name,
+        # different video) silently transcribes the wrong audio.
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(a),
+             "-t", str(CHUNK_S), "-i", str(wav), "-vn", "-ar", "16000",
+             "-ac", "1", "-codec:a", "pcm_s16le", str(part_wav)],
+            check=True)
         data = None
         for attempt in range(3):
             try:
@@ -564,80 +655,191 @@ _GEMINI_MODELS = ["gemini-3-flash-preview", "gemini-3.1-flash-lite"]
 _GEMINI_MODEL_IDX = [0]  # sticks to the fallback once the primary is capped
 
 
+def _gemini_http_error(status):
+    err = requests.HTTPError(f"Gemini HTTP {status}")
+    err.response = type("R", (), {"status_code": status})()
+    return err
+
+
+# Gemini keys, in rotation order. The free tier is 20 requests/day PER
+# PROJECT, so extra projects mean extra keys: GEMINI_API_KEYS takes a
+# comma-separated list (one key per project), or GEMINI_API_KEY plus
+# GEMINI_API_KEY_2, _3, ... In VAULT_MODE the secure connector key is
+# tried FIRST, then the env keys.
+_GEMINI_KEYS = []
+if os.environ.get("GEMINI_API_KEYS"):
+    _GEMINI_KEYS = [k.strip() for k in
+                    os.environ["GEMINI_API_KEYS"].split(",") if k.strip()]
+else:
+    _GEMINI_KEYS = [os.environ.get("GEMINI_API_KEY", "")]
+    i = 2
+    while os.environ.get(f"GEMINI_API_KEY_{i}"):
+        _GEMINI_KEYS.append(os.environ[f"GEMINI_API_KEY_{i}"])
+        i += 1
+_GEMINI_KEYS = [k for k in _GEMINI_KEYS if k]
+
+
+def _gemini_post_once(model, body, key):
+    """A single generateContent attempt with one credential. Returns
+    (status, json_or_None, retry_after_or_None, error_body_or_None).
+    Raises requests.Timeout/ConnectionError on transport failures.
+    key=None means the VAULT_MODE secure connector; otherwise the
+    key is sent as the plain x-goog-api-key header."""
+    url = f"{GBASE}/models/{model}:generateContent"
+    if key is None:
+        import urllib.request
+        import urllib.error
+        sys.path.insert(
+            0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import (add_surrogate_to_request,
+                                         read_json_response)
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     method="POST")
+        req.add_header("User-Agent", UA)
+        req.add_header("Content-Type", "application/json")
+        add_surrogate_to_request(
+            req, "custom.gemini-api",
+            allowed_hosts=["generativelanguage.googleapis.com"])
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(urllib.request.getproxies()))
+        try:
+            with opener.open(req, timeout=180) as r:
+                return 200, read_json_response(r), None, None
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode(errors="replace")
+            except Exception:
+                detail = ""
+            return e.code, None, e.headers.get("Retry-After"), detail
+        except Exception as e:
+            raise requests.ConnectionError(str(e))
+    r = requests.post(url,
+                      headers={"x-goog-api-key": key,
+                               "Content-Type": "application/json",
+                               "User-Agent": UA},
+                      json=body, timeout=180)
+    if r.status_code == 200:
+        return 200, r.json(), None, None
+    return r.status_code, None, r.headers.get("Retry-After"), r.text
+
+
 def _gemini_call(model, body):
-    """One generateContent call. On 429/503, wait (Retry-After if given,
-    else exponential backoff) and retry — free-tier caps are per-minute,
-    so patience beats failure. Returns the response JSON."""
-    waits = [30, 60, 120, 240, 240]
-    for attempt in range(len(waits) + 1):
-        r = requests.post(
-            f"{GBASE}/models/{model}:generateContent",
-            headers={"x-goog-api-key": GEMINI_KEY,
-                     "Content-Type": "application/json",
-                     "User-Agent": UA},
-            json=body, timeout=180)
-        if r.status_code in (429, 503) and attempt < len(waits):
-            wait = waits[attempt]
-            ra = r.headers.get("Retry-After")
-            if ra and ra.isdigit():
-                wait = min(300, max(wait, int(ra)))
-            print(f"Gemini {model} HTTP {r.status_code} — waiting "
-                  f"{wait}s (attempt {attempt + 1})", flush=True)
-            time.sleep(wait)
-            continue
-        r.raise_for_status()
-        return r.json()
-    r.raise_for_status()
-    return r.json()
+    """One generateContent call with patience AND key rotation: a
+    per-minute 429/503 is retried on the same key with backoff
+    (Retry-After honoured); a per-DAY quota 429 (Google's error body
+    names GenerateRequestsPerDayPerProjectPerModel) switches to the
+    next key immediately — each project holds its own 20/day.
+    Transport timeouts get up to 3 retries. Returns the response
+    JSON; raises HTTPError only when every key is spent for the day."""
+    keys = ([None] if os.environ.get("VAULT_MODE") else []) + _GEMINI_KEYS
+    if not keys:
+        raise _gemini_http_error(401)
+    waits = [30, 60, 120]
+    timeout_tries = 0
+    for ki, key in enumerate(keys):
+        label = "vault key" if key is None else f"key {ki + 1}"
+        attempt = 0
+        while True:
+            try:
+                status, payload, ra, detail = _gemini_post_once(
+                    model, body, key)
+            except (requests.Timeout, requests.ConnectionError) as e:
+                timeout_tries += 1
+                if timeout_tries > 3:
+                    raise
+                print(f"Gemini {model} transport error ({e}) — waiting "
+                      f"30s (retry {timeout_tries})", flush=True)
+                time.sleep(30)
+                continue
+            if status == 200:
+                return payload
+            daily = (status == 429 and detail
+                     and "PerDay" in detail)
+            if daily:
+                print(f"Gemini {model}: {label} spent its 20/day — "
+                      f"switching key", flush=True)
+                break
+            if status in (429, 503) and attempt < len(waits):
+                wait = waits[attempt]
+                if ra and str(ra).isdigit():
+                    wait = min(300, max(wait, int(ra)))
+                print(f"Gemini {model} HTTP {status} ({label}) — "
+                      f"waiting {wait}s (attempt {attempt + 1})",
+                      flush=True)
+                time.sleep(wait)
+                attempt += 1
+                continue
+            raise _gemini_http_error(status)
+    raise _gemini_http_error(429)
+
+
+def _parse_numbered(text):
+    """Parse 'N. text' lines into {N: text}; unnumbered lines are
+    appended to the previous number when one is open."""
+    got = {}
+    cur = None
+    for raw in text.splitlines():
+        m = re.match(r"^\s*(\d+)\s*[.):\-]\s*(.*)$", raw)
+        if m:
+            cur = int(m.group(1))
+            got[cur] = m.group(2).strip()
+        elif cur is not None and raw.strip():
+            got[cur] = (got[cur] + " " + raw.strip()).strip()
+    return got
+
+
+def _translate_batch(model, batch, system_text):
+    """One mega-batch call (up to ~100 lines). Returns {idx: my} with
+    idx local to the batch; missing indices get ONE repair call that
+    re-asks only for the missing lines."""
+    user = ("Translate each numbered line. Output ONLY the numbered "
+            "Burmese lines, same numbers, nothing else.\n\n"
+            + "\n".join(f"{j+1}. {s}" for j, s in enumerate(batch)))
+    body = {"system_instruction": {"parts": [{"text": system_text}]},
+            "contents": [{"parts": [{"text": user}]}],
+            "generationConfig": {"temperature": 0.3,
+                                 "maxOutputTokens": 64000}}
+    d = _gemini_call(model, body)
+    text = d["candidates"][0]["content"]["parts"][0]["text"]
+    got = _parse_numbered(text)
+    missing = [j for j in range(len(batch)) if j + 1 not in got
+               or not got[j + 1]]
+    if missing:
+        print(f"Gemini batch: {len(missing)} lines missing, repairing",
+              flush=True)
+        sub = [batch[j] for j in missing]
+        user2 = ("Translate each numbered line. Output ONLY the numbered "
+                 "Burmese lines, same numbers, nothing else.\n\n"
+                 + "\n".join(f"{j+1}. {s}" for j, s in enumerate(sub)))
+        body2 = {"system_instruction": {"parts": [{"text": system_text}]},
+                 "contents": [{"parts": [{"text": user2}]}],
+                 "generationConfig": {"temperature": 0.3,
+                                      "maxOutputTokens": 32000}}
+        d2 = _gemini_call(model, body2)
+        got2 = _parse_numbered(
+            d2["candidates"][0]["content"]["parts"][0]["text"])
+        for k, j in enumerate(missing):
+            if k + 1 in got2 and got2[k + 1]:
+                got[j + 1] = got2[k + 1]
+    return got
 
 
 def gemini_translate(lines, system_text):
-    """run_sample6.gemini_translate with a plain x-goog-api-key,
-    429 backoff + a lite-model rescue if the preview model's
-    free quota is exhausted."""
-    out = []
-    B = 8
+    """Mega-batch translation on the approved model only. The free
+    tier allows ~20 calls/day, so each call carries up to 100 lines
+    (a 1-hour video ≈ 6-7 calls). No silent fallback to a weaker
+    model — quality stays at the approved level or the job fails."""
+    model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+    out = [None] * len(lines)
+    B = 100
     for i in range(0, len(lines), B):
         batch = lines[i:i + B]
-        user = ("Translate each numbered line. Output ONLY the numbered "
-                "Burmese lines, same numbers, nothing else.\n\n"
-                + "\n".join(f"{j+1}. {s}" for j, s in enumerate(batch)))
-        body = {"system_instruction": {"parts": [{"text": system_text}]},
-                "contents": [{"parts": [{"text": user}]}],
-                "generationConfig": {"temperature": 0.3,
-                                     "maxOutputTokens": 8000}}
-        parts = None
-        while _GEMINI_MODEL_IDX[0] < len(_GEMINI_MODELS):
-            model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
-            try:
-                for attempt in range(2):
-                    d = _gemini_call(model, body)
-                    text = d["candidates"][0]["content"]["parts"][0]["text"]
-                    parts = []
-                    for line in text.splitlines():
-                        line = re.sub(r"^\s*\d+\s*[.):\-]\s*", "",
-                                      line).strip()
-                        if line:
-                            parts.append(line)
-                    if len(parts) == len(batch):
-                        break
-                    parts = None
-                break
-            except requests.HTTPError as e:
-                if (e.response is not None
-                        and e.response.status_code in (429, 503)
-                        and _GEMINI_MODEL_IDX[0] + 1 < len(_GEMINI_MODELS)):
-                    _GEMINI_MODEL_IDX[0] += 1
-                    print(f"Gemini: switching to "
-                          f"{_GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]} "
-                          f"(quota rescue)", flush=True)
-                    parts = None
-                    continue
-                raise
-        if parts is None:
-            raise RuntimeError("Gemini returned a wrong line count")
-        out.extend(parts)
-        time.sleep(6)
+        got = _translate_batch(model, batch, system_text)
+        for j in range(len(batch)):
+            out[i + j] = got.get(j + 1)
+        time.sleep(3)
+    if any(v is None or not str(v).strip() for v in out):
+        raise RuntimeError("Gemini returned a wrong line count")
     return out
 
 
@@ -906,12 +1108,22 @@ def render(video, segs, cfg, duration, cb):
     720x1280 centre-crop fill; blur box from settings fractions; subs
     centred on the blur band; 300s windows + concat."""
     sw, sh, _ = ffprobe(video)
-    if sw / sh > 9 / 16:
-        ch, cw = sh, int(sh * 9 / 16)
+    sar = probe_sar(video)
+    nw = max(2, int(sw * sar) // 2 * 2)
+    nh = max(2, sh // 2 * 2)
+    if nw / nh > 9 / 16:
+        ch, cw = nh, int(nh * 9 / 16)
     else:
-        cw, ch = sw, int(sw * 16 / 9)
-    cx, cy = (sw - cw) // 2, (sh - ch) // 2
-    W, H = 720, 1280
+        cw, ch = nw, int(nw * 16 / 9)
+    cx, cy = (nw - cw) // 2, (nh - ch) // 2
+    # Canvas follows the source's REAL size: a small source (VOE's
+    # 405-wide display) gains nothing from a 720-wide canvas — it only
+    # inflates the file. Small source -> FastMM-size 480x854 with a
+    # tight bitrate cap; genuinely HD source -> 720x1280.
+    if nw <= 500:
+        W, H, MAXRATE = 480, 854, "850k"
+    else:
+        W, H, MAXRATE = 720, 1280, "1400k"
     base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     pngs = render_pngs(segs, WORK / "pngs", W, base_font, colour)
@@ -932,7 +1144,10 @@ def render(video, segs, cfg, duration, cb):
         inputs = ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(video)]
         for p, _, _ in win_pngs:
             inputs += ["-i", str(p)]
-        fc = [f"[0:v]crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}[v0]"]
+        fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
+              ":flags=lanczos,setsar=1,hqdn3d=1.5:1.5:3:3,"
+              f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
+              "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
         if blur:
             fc.append(f"{base}split[ba][bb]")
@@ -949,7 +1164,9 @@ def render(video, segs, cfg, duration, cb):
                ["-filter_complex", ";".join(fc), "-map", base])
         if audio:
             cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
-        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "22",
+        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
+                "-maxrate", MAXRATE,
+                "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
         subprocess.run(cmd, check=True)
         parts.append(part)
@@ -1108,10 +1325,15 @@ def main_draft():
     PROG.update(80, "Preview ဖန်တီးနေတယ်")
     preview = WORK / "preview.mp4"
     try:
-        make_preview(video, preview)
+        make_preview(video, preview, duration)
     except Exception as e:
         fail("Preview ဖန်တီး", e)
     PROG.update(90, "တင်နေတယ်")
+    if os.environ.get("SKIP_UPLOAD"):
+        print(f"SKIP_UPLOAD: local draft at {WORK} "
+              f"(preview={preview}, job={job_path})", flush=True)
+        print("DRAFT DONE local", flush=True)
+        return
     try:
         rel = gh_release(title)
         upload_asset(rel, video, "video/mp4")
