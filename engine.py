@@ -1228,6 +1228,34 @@ def upload_asset(release, path, ctype):
     return r.json()["browser_download_url"]
 
 
+def gh_put_job_json(job_path):
+    """Commit job.json into the repo at jobs/<JOB_ID>.json so the
+    Mini App can fetch it from raw.githubusercontent.com — release
+    asset downloads send NO CORS header, so the editor's fetch()
+    of the release copy is blocked by the browser (found
+    2026-12-06: draft existed but the editor could never load its
+    cues). raw.githubusercontent.com sends
+    Access-Control-Allow-Origin: *, so this copy loads. Best
+    effort: any failure is logged and the draft still completes."""
+    try:
+        api = (f"https://api.github.com/repos/{GH_REPO}/contents/"
+               f"jobs/{JOB_ID}.json")
+        body = {"message": f"job {JOB_ID} cues",
+                "content": base64.b64encode(
+                    job_path.read_bytes()).decode()}
+        r = requests.get(api, headers=_gh_hdr(), timeout=60)
+        if r.status_code == 200:
+            body["sha"] = r.json()["sha"]
+        r = requests.put(api, headers=_gh_hdr(), json=body,
+                         timeout=60)
+        r.raise_for_status()
+        print("job.json committed to repo jobs/", flush=True)
+        return True
+    except Exception as e:
+        print("job.json repo commit skipped:", e, flush=True)
+        return False
+
+
 def _gh_hdr():
     return {"Authorization": f"Bearer {GH_TOKEN}",
             "Accept": "application/vnd.github+json", "User-Agent": UA}
@@ -1339,6 +1367,7 @@ def main_draft():
         upload_asset(rel, video, "video/mp4")
         preview_url = upload_asset(rel, preview, "video/mp4")
         upload_asset(rel, job_path, "application/json")
+        gh_put_job_json(job_path)
     except Exception as e:
         fail("GitHub သို့ တင်", e)
     PROG.update(98, "တင်ပြီးပြီ")
