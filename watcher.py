@@ -25,7 +25,13 @@ TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 JOBS_PATH = os.environ.get("JOBS_PATH", "")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-APP_URL = "https://tuntango79.neocities.org/subtitle/"
+# The ?v= busts Telegram WebView's hard page cache: bump SETUP_VER
+# whenever the Mini App page changes materially, and the menu
+# button is re-registered with the fresh URL (2026-12-06: his phone
+# kept serving the pre-fix page from cache, so the fixed editor
+# never reached him until the button URL itself changed).
+APP_URL = "https://tuntango79.neocities.org/subtitle/?v=3"
+SETUP_VER = "3"
 # Owner lock (his decision 2026-12-02): the bot serves ONLY his own
 # Telegram account. Messages from anyone else are silently ignored —
 # no reply, no job, no quota spent.
@@ -92,7 +98,7 @@ def setup_once():
                      {"command": "help",
                       "description": "အကူအညီ"}])
     print("setMyCommands:", d.get("ok"), flush=True)
-    SETUP_FILE.write_text("1")
+    SETUP_FILE.write_text(SETUP_VER)
 
 
 def _read_tg_page(path):
@@ -261,7 +267,8 @@ def main():
         me = tg("getMe")
         print("getMe:", (me.get("result") or {}).get("username"),
               (me.get("result") or {}).get("id"), flush=True)
-        if not SETUP_FILE.exists():
+        if (not SETUP_FILE.exists()
+                or SETUP_FILE.read_text().strip() != SETUP_VER):
             setup_once()
         offset = 0
         if OFF_FILE.exists():
