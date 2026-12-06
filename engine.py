@@ -1291,6 +1291,39 @@ def download_asset(asset, dest):
 
 
 # ----------------------------------------------------------------- main
+def build_caption_cues(data, ivs):
+    """Build cues from the source's own burned-in caption intervals:
+    each interval's EN text is the ASR words actually spoken inside
+    it (word timestamps), so cue boundaries ARE caption boundaries
+    — the FastMM-style clause sync. (The old sentence-cue path let
+    one long cue span 2-3 caption changes, so the Burmese line sat
+    on screen for words not yet spoken — his 2026-12-06 complaint
+    "စကားပြောနဲ့ စာတန်း ကွက်တိ မကျ".) One cue per caption interval.
+    An interval with no ASR words inside falls back to its OCR
+    text."""
+    words = data.get("words", [])
+
+    def words_in(a, b):
+        return " ".join(
+            w["word"].strip() for w in words
+            if a - 0.15 <= (w["start"] + w["end"]) / 2 <= b + 0.15
+        ).strip()
+
+    # One cue per caption interval, no merging: the captioner's own
+    # splits are the sync standard (a merged pair tested worse —
+    # ASR word punctuation is too unreliable to gate merges on).
+    groups = [{"start": iv["start"], "end": iv["end"],
+               "ocr": iv["text"]} for iv in ivs]
+    cues = []
+    for g in groups:
+        en = words_in(g["start"], g["end"]) or g["ocr"]
+        en = re.sub(r"\s+", " ", en).strip()
+        if en:
+            cues.append({"start": g["start"], "end": g["end"],
+                         "text": en})
+    return cues
+
+
 def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
@@ -1318,33 +1351,32 @@ def main_draft():
     except Exception as e:
         fail("အသံ မှတ်သား (ASR)", e)
     PROG.update(35, "အသံ မှတ်သားပြီး")
-    PROG.update(40, "ဘာသာပြန်နေတယ်")
+    PROG.update(40, "အချိန် ညှိနေတယ်")
+    ivs = []
     try:
-        cues = build_cues(data)
-        system_text = SYSTEM6
-        if cfg.get("glossary"):
-            system_text += ("\nGlossary — always keep these names/places "
-                            "in English letters: " + str(cfg["glossary"]))
+        ivs = ocr_intervals(video, duration)
+    except Exception as e:
+        print("OCR intervals skipped:", e, flush=True)
+    system_text = SYSTEM6
+    if cfg.get("glossary"):
+        system_text += ("\nGlossary — always keep these names/places "
+                        "in English letters: " + str(cfg["glossary"]))
+    PROG.update(50, "ဘာသာပြန်နေတယ်")
+    try:
+        if len(ivs) >= 3:
+            cues = build_caption_cues(data, ivs)
+            print(f"caption cues: {len(cues)} from {len(ivs)} "
+                  "intervals", flush=True)
+        else:
+            cues = build_cues(data)
+            print(f"sentence cues: {len(cues)} (OCR intervals: "
+                  f"{len(ivs)})", flush=True)
         mys = gemini_translate([c["text"] for c in cues], system_text)
         segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
                  "my": clean_my(m)} for c, m in zip(cues, mys)]
     except Exception as e:
         fail("ဘာသာပြန်", e)
-    PROG.update(55, "ဘာသာပြန်ပြီး")
-    PROG.update(60, "အချိန် ညှိနေတယ်")
-    try:
-        ivs = ocr_intervals(video, duration)
-        if ivs:
-            new_segs, matched = apply_ocr_times(segs, ivs)
-            if matched >= 3:
-                segs = new_segs
-                print(f"OCR retime applied: {matched} cues", flush=True)
-            else:
-                print(f"OCR matched only {matched} cues; keeping ASR "
-                      "times", flush=True)
-    except Exception as e:
-        print("OCR retime skipped:", e, flush=True)
-    PROG.update(70, "အချိန် ညှိပြီး")
+    PROG.update(70, "ဘာသာပြန်ပြီး")
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
